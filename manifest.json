@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "__MSG_extName__",
   "short_name": "Skilldock",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "__MSG_extDescription__",
   "default_locale": "zh_CN",
   "action": {
@@ -48,7 +48,8 @@
     "activeTab",
     "scripting",
     "contextMenus",
-    "alarms"
+    "alarms",
+    "offscreen"
   ],
   "host_permissions": ["<all_urls>"],
   "commands": {

@@ -56,6 +56,57 @@ function firstMatch(html, pattern) {
   return html.match(pattern)?.[1] || "";
 }
 
+// 从指定起始标签向后找同标签配对的闭合位置，返回内部 HTML（处理嵌套 div 不会被第一个 </div> 截断）。
+function balancedInnerHtml(source, openEndIndex, tagName) {
+  const re = new RegExp(`<\\/?${tagName}\\b[^>]*>`, "gi");
+  re.lastIndex = openEndIndex;
+  let depth = 1;
+  let m;
+  while ((m = re.exec(source))) {
+    const closing = m[0][1] === "/";
+    const selfClosing = /\/>$/.test(m[0]);
+    if (closing) depth -= 1;
+    else if (!selfClosing) depth += 1;
+    if (depth === 0) return source.slice(openEndIndex, m.index);
+  }
+  return source.slice(openEndIndex);
+}
+
+function extractBestContainerHtml(source) {
+  // 1) 优先 article / main
+  for (const tag of ["article", "main"]) {
+    const re = new RegExp(`<${tag}\\b[^>]*>`, "gi");
+    let m;
+    let best = "";
+    while ((m = re.exec(source))) {
+      const inner = balancedInnerHtml(source, m.index + m[0].length, tag);
+      if (inner.length > best.length) best = inner;
+    }
+    if (best && textFromHtml(best).length >= 200) return best;
+  }
+  // 2) 常见正文容器（HighWire 如 JNeurosci 用 div.highwire-markup，页面里大量 div.content 其实是导航）
+  const openRe = /<(div|section)\b[^>]*>/gi;
+  const candidates = [];
+  let m;
+  let budget = 0;
+  while ((m = openRe.exec(source)) && candidates.length < 40 && budget < 4_000_000) {
+    const tagOpen = m[0];
+    if (!/(?:class|id)=["'][^"']*(?:highwire-markup|fulltext-view|article-body|article-content|article-body-wrap|content-body|entry-content|post-content)[^"']*["']/i.test(tagOpen)) {
+      continue;
+    }
+    const inner = balancedInnerHtml(source, m.index + tagOpen.length, m[1]);
+    budget += inner.length;
+    const text = textFromHtml(inner);
+    if (text.length < 200) continue;
+    const links = (inner.match(/<a\b/gi) || []).length;
+    // 链接密度惩罚：过滤掉碰巧带类似类名的菜单容器
+    const score = text.length - links * 25;
+    candidates.push({ html: inner, score });
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0]?.html || "";
+}
+
 export function extractReadableHtml(html, url = "") {
   const source = String(html || "");
   const title = textFromHtml(firstMatch(source, /<title\b[^>]*>([\s\S]*?)<\/title>/i));
@@ -63,7 +114,7 @@ export function extractReadableHtml(html, url = "") {
     firstMatch(source, /<meta\b(?=[^>]*(?:name|property)=["'](?:description|og:description)["'])[^>]*content=["']([^"']*)["'][^>]*>/i)
       || firstMatch(source, /<meta\b(?=[^>]*content=["'][^"']*["'])[^>]*(?:name|property)=["'](?:description|og:description)["'][^>]*content=["']([^"']*)["'][^>]*>/i)
   ).replace(/\s+/g, " ").trim();
-  const article = firstMatch(source, /<(?:article|main)\b[^>]*>([\s\S]*?)<\/(?:article|main)>/i);
-  const text = textFromHtml(article || source);
+  const container = extractBestContainerHtml(source);
+  const text = textFromHtml(container || source);
   return { title: title || url, description, text };
 }

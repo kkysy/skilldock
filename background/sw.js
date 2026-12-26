@@ -83,6 +83,8 @@ function send(port, msg) {
 }
 
 function isRestrictedUrl(url = "") {
+  // Skilldock 自带 PDF 阅读器页允许作为工作标签页（其正文由 PDF 解析通道提供）
+  if (url.startsWith(chrome.runtime.getURL("viewer/index.html"))) return false;
   return /^(chrome|edge|about|chrome-extension|devtools|view-source):/i.test(url)
     || url.startsWith("https://chrome.google.com/webstore")
     || url.startsWith("https://chromewebstore.google.com");
@@ -104,21 +106,49 @@ async function getTab(tabId) {
 
 // executeScript 注入的自包含回退函数，逻辑需与 content/content.js 的 extractPage/grabPageImages/pageImageCandidates/getPageImage 保持同步
 async function extractPageFn(withImages, start = 0, maxLength = 10000) {
-  const root = [
-    document.querySelector("main"),
-    document.querySelector("article"),
-    document.querySelector("#content"),
-    document.querySelector(".content"),
-    document.body,
-    document.documentElement
-  ].find(Boolean);
+  // 自包含函数（会被 executeScript 序列化）：不要引用外层变量。
+  // 与 content.js 一致：按段落文本加分、链接文字扣分选正文容器，避开 Drupal/HighWire 菜单里的 .content
+  const specific = "article,main,[role='main'],.highwire-markup,.article.fulltext-view,.fulltext-view,.article-body,.article-content,#article-content,.content-body,.entry-content,.post-content,.markdown-body,#content,#main";
+  const generic = ".content,.main,#wrapper-content,.page-content";
+  const nodes = [];
+  const seen = new Set();
+  for (const el of document.querySelectorAll(specific)) {
+    if (!seen.has(el) && nodes.length < 90) { seen.add(el); nodes.push(el); }
+  }
+  for (const el of document.querySelectorAll(generic)) {
+    if (!seen.has(el) && nodes.length < 90) { seen.add(el); nodes.push(el); }
+  }
+  const textOf = (el) => (el.innerText || el.textContent || "").trim();
+  let root = null;
+  let bestScore = 0;
+  for (const el of nodes) {
+    const text = textOf(el);
+    if (!text) continue;
+    let linkLen = 0;
+    for (const a of el.querySelectorAll("a")) linkLen += textOf(a).length;
+    linkLen = Math.min(text.length, linkLen);
+    let paraLen = 0;
+    for (const p of el.querySelectorAll("p")) {
+      if (!p.closest("nav,header,footer,aside,[role='navigation']")) paraLen += textOf(p).length;
+    }
+    let score = paraLen * 3 + text.length - linkLen * 3;
+    const desc = `${el.id || ""} ${el.className || ""}`;
+    if (el.matches("nav,[role='navigation']") || /(^|\s)[\w-]*(menu|navbar|nav-bar|sidebar|header|footer)[\w-]*(\s|$)/i.test(desc)) score *= 0.1;
+    if (el.matches(".highwire-markup,.fulltext-view,article,.article-body,.article-content,[role='main']")) score *= 1.2;
+    else if (el.tagName === "MAIN") score *= 1.1;
+    if (score > bestScore) { bestScore = score; root = el; }
+  }
+  root = root || document.body || document.documentElement;
   if (!root) return { ok: false, error: "页面还没有正文" };
   const clone = root.cloneNode(true);
-  clone.querySelectorAll("script,style,noscript,svg").forEach((n) => n.remove());
-  if (root === document.body || root === document.documentElement) {
-    clone.querySelectorAll("nav,header,footer").forEach((n) => n.remove());
-  }
-  const fullText = (clone.innerText || clone.textContent || "").replace(/\s+/g, " ").trim();
+  clone.querySelectorAll("script,style,noscript,svg,nav,header,footer,aside,form,[role='navigation'],[role='banner'],[role='contentinfo'],[hidden],[aria-hidden='true']").forEach((n) => n.remove());
+  clone.querySelectorAll("br").forEach((n) => n.replaceWith("\n"));
+  clone.querySelectorAll("p,h1,h2,h3,h4,h5,h6,li,tr,section,article,blockquote,pre,figcaption").forEach((n) => n.append("\n"));
+  const fullText = (clone.textContent || "")
+    .replace(/[ \t\f\v]+/g, " ")
+    .replace(/ *\n */g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
   const totalLength = fullText.length;
   const begin = Math.max(0, Math.min(Number(start) || 0, totalLength));
   const end = maxLength === 0 ? totalLength : Math.min(begin + Math.max(1, Number(maxLength) || 10000), totalLength);
@@ -192,7 +222,7 @@ async function extractPageFn(withImages, start = 0, maxLength = 10000) {
 }
 
 function extractLinksFn() {
-  const root = [document.querySelector("main"), document.querySelector("article"), document.querySelector("#content"), document.querySelector(".content")].find(Boolean) || document.body;
+  const root = [document.querySelector("article"), document.querySelector(".highwire-markup"), document.querySelector("main"), document.querySelector("[role='main']"), document.querySelector("#content")].find(Boolean) || document.body;
   const tracking = /^(utm_\w+|xtor|fbclid|gclid|yclid|msclkid|at_medium|at_ptr_name|at_campaign|spm|ref_src|ref_url|igshid|mc_cid|mc_eid)$/i;
   const linkKey = (href) => {
     try {
@@ -226,10 +256,9 @@ function extractLinksFn() {
 
 function searchPageFn(query) {
   const text = (() => {
-    const root = [document.querySelector("main"), document.querySelector("article"), document.querySelector("#content")].find(Boolean) || document.body;
+    const root = [document.querySelector("article"), document.querySelector(".highwire-markup"), document.querySelector("main"), document.querySelector("[role='main']"), document.querySelector("#content")].find(Boolean) || document.body;
     const clone = root.cloneNode(true);
-    clone.querySelectorAll("script,style,noscript,svg").forEach((n) => n.remove());
-    if (root === document.body) clone.querySelectorAll("nav,header,footer").forEach((n) => n.remove());
+    clone.querySelectorAll("script,style,noscript,svg,nav,header,footer,aside,[role='navigation']").forEach((n) => n.remove());
     return (clone.innerText || clone.textContent || "").replace(/\s+/g, " ").trim();
   })();
   const hay = text.replace(/[\u2018\u2019\u201c\u201d"'()[\]{}<>;:!?,]/g, " ").toLowerCase();
@@ -355,6 +384,243 @@ async function injectContent(tabId) {
   }
 }
 
+// ---------- PDF 标签页支持 ----------
+// Chrome 自带 PDF 查看器主体在 chrome-extension://mhjfb... 受限页面里，注入脚本读不到内容。
+// 做法：识别 PDF 标签页的源地址，在 offscreen 文档里带 cookie 拉取 PDF 并用项目自带 pdf.js 解析，
+// SW 缓存全文（LRU），read_page 分页、search_page 检索、自动上下文预览共用同一份文本与偏移。
+const PDF_DOC_CACHE_MAX = 4;
+const pdfDocCache = new Map(); // pdfUrl -> entry 或 { promise }（统一存 { promise } 方便去重并发）
+const pdfTabDetectCache = new Map(); // tabId -> { tabUrl, result, at }
+let offscreenSetupPromise = null;
+
+function pdfUrlFromTabUrl(tabUrl = "") {
+  try {
+    const u = new URL(tabUrl);
+    if (tabUrl.startsWith(chrome.runtime.getURL("viewer/index.html"))) {
+      const src = u.searchParams.get("src");
+      return src || null;
+    }
+    // Chrome 内置 PDF 扩展页（若 tab.url 直接暴露为该形式）
+    if (u.hostname === "mhjfbmdgcfjbbpaeojofohoefgiehjai") {
+      const file = u.searchParams.get("file") || u.searchParams.get("url");
+      if (file) return file;
+      const m = decodeURIComponent(u.hash || u.search).match(/https?:\/\/[^\s&]+/i);
+      return m ? m[0] : null;
+    }
+    if (/^https?:$|^file:$/.test(u.protocol) && /\.pdf$/i.test(u.pathname)) return u.href;
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+async function detectPdfForTab(tab) {
+  const tabUrl = tab.url || tab.pendingUrl || "";
+  const cached = pdfTabDetectCache.get(tab.id);
+  if (cached && cached.tabUrl === tabUrl && Date.now() - cached.at < 10000) return cached.result;
+
+  let result = null;
+  const fromUrl = pdfUrlFromTabUrl(tabUrl);
+  if (fromUrl) {
+    result = { isPdf: true, pdfUrl: fromUrl };
+  } else if (!isRestrictedUrl(tabUrl)) {
+    try {
+      const r = await chrome.tabs.sendMessage(tab.id, { type: "DETECT_PDF" });
+      if (r?.isPdf && r.pdfUrl) result = { isPdf: true, pdfUrl: r.pdfUrl };
+    } catch {
+      /* content script 未就绪时按非 PDF 走常规 DOM 读取 */
+    }
+  }
+  pdfTabDetectCache.set(tab.id, { tabUrl, result, at: Date.now() });
+  if (pdfTabDetectCache.size > 50) pdfTabDetectCache.delete(pdfTabDetectCache.keys().next().value);
+  return result;
+}
+
+async function ensureOffscreenPdfDoc() {
+  if (!chrome.offscreen) throw new Error("当前浏览器不支持 offscreen 文档，无法后台解析 PDF。");
+  const existing = chrome.runtime.getContexts
+    ? await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] })
+    : [];
+  if (existing.length) return;
+  try {
+    await chrome.offscreen.createDocument({
+      url: "offscreen/index.html",
+      reasons: ["DOM_PARSER"],
+      justification: "用 PDF.js 提取当前 PDF 标签页正文供模型阅读"
+    });
+  } catch (err) {
+    if (!/single offscreen|already exists/i.test(err.message || "")) throw err;
+  }
+}
+
+async function ensureOffscreenReady() {
+  if (!offscreenSetupPromise) {
+    offscreenSetupPromise = ensureOffscreenPdfDoc().finally(() => {
+      offscreenSetupPromise = null;
+    });
+  }
+  return offscreenSetupPromise;
+}
+
+function getPdfDocument(pdfUrl) {
+  if (pdfDocCache.has(pdfUrl)) {
+    const entry = pdfDocCache.get(pdfUrl);
+    pdfDocCache.delete(pdfUrl);
+    pdfDocCache.set(pdfUrl, entry);
+    return entry.promise;
+  }
+  const promise = (async () => {
+    await ensureOffscreenReady();
+    const req = {
+      target: "skilldock-offscreen",
+      type: "PDF_REQUEST",
+      mode: "full",
+      url: pdfUrl
+    };
+    const sendOnce = () =>
+      Promise.race([
+        chrome.runtime.sendMessage(req),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("PDF 解析超时（90 秒）")), 90000))
+      ]);
+    let r = await sendOnce().catch(() => null);
+    if (!r) {
+      // offscreen 可能刚好被空闲回收，重建后再试一次
+      await ensureOffscreenPdfDoc();
+      r = await sendOnce().catch((e) => ({ ok: false, error: e.message }));
+    }
+    if (!r?.ok) throw new Error(r?.error || "PDF 文本提取失败");
+    return r;
+  })().catch((err) => {
+    pdfDocCache.delete(pdfUrl);
+    throw err;
+  });
+  pdfDocCache.set(pdfUrl, { promise });
+  while (pdfDocCache.size > PDF_DOC_CACHE_MAX) {
+    pdfDocCache.delete(pdfDocCache.keys().next().value);
+  }
+  return promise;
+}
+
+function slicePdfDocument(doc, startArg, maxLengthArg) {
+  const fullText = doc.text || "";
+  const totalLength = fullText.length;
+  const start = Math.max(0, Math.min(Number(startArg) || 0, totalLength));
+  const maxLength = maxLengthArg === 0 ? totalLength : Math.max(1, Number(maxLengthArg) || 10000);
+  const end = Math.min(start + maxLength, totalLength);
+  return {
+    ok: true,
+    isPdf: true,
+    title: doc.title,
+    url: doc.url,
+    pageCount: doc.pageCount,
+    truncated: doc.truncated,
+    scanned: doc.scanned,
+    version: doc.version,
+    text: fullText.slice(start, end),
+    imageList: [],
+    contentInfo: {
+      isPartial: start > 0 || end < totalLength,
+      startPosition: start,
+      endPosition: end,
+      totalLength,
+      hasMore: end < totalLength,
+      nextStart: end < totalLength ? end : start
+    }
+  };
+}
+
+// 与 content.js searchPage 相同的短语优先 / 关键词 AND 邻近窗口策略，作用于缓存的 PDF 全文
+function searchPdfText(text, query, version) {
+  const base = { ok: true, version, totalLength: text.length };
+  const raw = String(query || "").replace(/\s+/g, " ").trim();
+  if (!raw) return { ...base, mode: "none", matches: [], missed: [], scattered: [] };
+  const norm = (s) => s.replace(/[‘’“”"'()[\]{}<>;:!?,]/g, " ").toLowerCase();
+  const hay = norm(text);
+  const needle = norm(raw).replace(/\s+/g, " ").trim();
+  const clip = (start, length, before = 120) => {
+    const from = Math.max(0, start - before);
+    const to = Math.min(text.length, start + length + 200);
+    return { start, end: to, text: text.slice(from, to).trim() };
+  };
+  const parts = needle.split(" ").filter(Boolean).map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (!parts.length) return { ...base, mode: "none", matches: [], missed: [], scattered: [] };
+  const phraseRe = new RegExp(parts.join("\\s+"), "g");
+  const phrase = [];
+  let m;
+  while (phrase.length < 5 && (m = phraseRe.exec(hay))) {
+    phrase.push({ start: m.index, length: m[0].length });
+    if (!m[0].length) phraseRe.lastIndex += 1;
+  }
+  if (phrase.length) {
+    return { ...base, mode: "phrase", matches: phrase.map((p) => clip(p.start, p.length)), missed: [], scattered: [] };
+  }
+  const tokens = [...new Set(needle.split(" ").filter((t) => t.length > 1))];
+  const stop = new Set(["the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or", "is", "are", "was", "were", "be", "by", "with", "from", "that", "this"]);
+  const req = tokens.filter((t) => !stop.has(t));
+  const need = req.length ? req : tokens;
+  const occ = (tok) => {
+    const list = [];
+    let from = 0;
+    while (list.length < 300) {
+      const i = hay.indexOf(tok, from);
+      if (i < 0) break;
+      list.push(i);
+      from = i + tok.length;
+    }
+    return list;
+  };
+  const pos = new Map(tokens.map((t) => [t, occ(t)]));
+  const missed = need.filter((t) => !pos.get(t).length);
+  const matches = [];
+  if (!missed.length) {
+    const rarest = need.slice().sort((a, b) => pos.get(a).length - pos.get(b).length)[0];
+    for (const center of pos.get(rarest)) {
+      if (matches.length >= 5) break;
+      const lo = Math.max(0, center - 200);
+      const hi = Math.min(hay.length, center + 200);
+      if (!need.every((t) => pos.get(t).some((x) => x >= lo && x <= hi))) continue;
+      if (matches.some((x) => Math.abs(x.start - lo) < 150)) continue;
+      matches.push(clip(lo, 200, 0));
+    }
+  }
+  if (matches.length) return { ...base, mode: "and", matches, missed, scattered: [] };
+  const scattered = tokens.filter((t) => pos.get(t).length).map((t) => ({ token: t, start: pos.get(t)[0] })).slice(0, 5);
+  if (!missed.length) return { ...base, mode: "scattered", matches: [], missed: [], scattered };
+  return { ...base, mode: "none", matches: [], missed, scattered };
+}
+
+async function tryPdfAwareCall(tab, message) {
+  if (!["EXTRACT_PAGE", "SEARCH_PAGE", "EXTRACT_LINKS"].includes(message.type)) return null;
+  const info = await detectPdfForTab(tab);
+  if (!info?.pdfUrl) return null;
+  let doc;
+  try {
+    doc = await getPdfDocument(info.pdfUrl);
+  } catch (err) {
+    return { pdfError: err.message || String(err) };
+  }
+  if (message.type === "EXTRACT_PAGE") {
+    return { pdfResult: slicePdfDocument(doc, message.start, message.maxLength) };
+  }
+  if (message.type === "SEARCH_PAGE") {
+    const version = doc.version || `${doc.text.length.toString(36)}-pdf`;
+    return { pdfResult: searchPdfText(doc.text, message.query, version) };
+  }
+  if (message.type === "EXTRACT_LINKS") {
+    const seen = new Set();
+    const others = [];
+    for (const m of doc.text.matchAll(/https?:\/\/[^\s<>()"'\]]+/g)) {
+      const href = m[0].replace(/[.,;]+$/, "");
+      if (seen.has(href)) continue;
+      seen.add(href);
+      others.push({ text: href.slice(0, 120), href });
+      if (others.length >= 50) break;
+    }
+    return { pdfResult: { ok: true, isPdf: true, inside: [], others, insideTotal: 0, othersTotal: others.length } };
+  }
+  return null;
+}
+
 async function callTab(tabId, message) {
   if (!tabId) return { ok: false, error: "没有可用的标签页。" };
   let tab;
@@ -363,19 +629,24 @@ async function callTab(tabId, message) {
   } catch {
     return { ok: false, error: "标签页不存在。" };
   }
+  const pdfAttempt = await tryPdfAwareCall(tab, message);
+  if (pdfAttempt?.pdfResult) return pdfAttempt.pdfResult;
+  const pdfError = pdfAttempt?.pdfError || "";
   if (isRestrictedUrl(tab.url || tab.pendingUrl || "")) {
-    return { ok: false, error: `无法读取系统页面。请切到普通网页后再问。` };
+    return { ok: false, error: pdfError ? `${pdfError}（当前是受限页面，无法回退到网页正文提取。）` : `无法读取系统页面。请切到普通网页后再问。` };
   }
+  const domIsPoorPdfFallback = (r) =>
+    pdfError && message.type === "EXTRACT_PAGE" && r?.ok && (r.contentInfo?.totalLength ?? r.text?.length ?? 0) < 300;
   try {
     const r = await chrome.tabs.sendMessage(tabId, message);
-    if (r) return r;
+    if (r && !domIsPoorPdfFallback(r)) return r;
   } catch {
     /* content script missing, usually after reloading the extension */
   }
   await injectContent(tabId);
   try {
     const r = await chrome.tabs.sendMessage(tabId, message);
-    if (r) return r;
+    if (r && !domIsPoorPdfFallback(r)) return r;
   } catch {
     /* fall through to executeScript */
   }
@@ -445,9 +716,9 @@ async function callTab(tabId, message) {
       return r?.result || { ok: false, error: "抓取图片失败" };
     }
   } catch (err) {
-    return { ok: false, error: `无法读取此页：${err.message}` };
+    return { ok: false, error: pdfError || `无法读取此页：${err.message}` };
   }
-  return { ok: false, error: "无法访问此页面。若刚重新加载了扩展，请先刷新这个网页。" };
+  return { ok: false, error: pdfError || "无法访问此页面。若刚重新加载了扩展，请先刷新这个网页。" };
 }
 
 const DEEPSEEK_SEARCH_URL = "https://api.deepseek.com/v1/tools/search";
@@ -792,12 +1063,15 @@ async function runTool(name, args, ctx) {
         nextStart: start + String(page.text || "").length
       };
       // 版本号用于判断页面是否已变化：search_page 给出的 start 只在同一版本内可靠
-      return `页面：${page.title || "未命名页面"}\n位置：${info.startPosition}-${info.endPosition} / ${info.totalLength}\n版本：${page.version || "未知"}\n还有后续内容：${info.hasMore ? "是" : "否"}\n下一段 start：${info.nextStart}\n\n${page.text || ""}`;
+      const pdfNote = page.isPdf
+        ? `\n来源类型：PDF 正文提取（共 ${page.pageCount || "?"} 页，"--- 第 N 页 ---" 为分页标记；正文由扩展解析，非浏览器插件内文本）${page.scanned ? "\n提示：该 PDF 文字层极少，可能是扫描件，提取文本可能不完整。" : ""}`
+        : "";
+      return `页面：${page.title || "未命名页面"}${pdfNote}\n位置：${info.startPosition}-${info.endPosition} / ${info.totalLength}\n版本：${page.version || "未知"}\n还有后续内容：${info.hasMore ? "是" : "否"}\n下一段 start：${info.nextStart}\n\n${page.text || ""}`;
     }
     case "list_tabs": {
       const tabs = await chrome.tabs.query({ currentWindow: true });
       return tabs
-        .filter((t) => t.url && !t.url.startsWith("chrome"))
+        .filter((t) => t.url && !isRestrictedUrl(t.url))
         .map((t) => `- [${t.id}] ${t.title} — ${t.url}`)
         .join("\n");
     }
@@ -855,7 +1129,8 @@ async function runTool(name, args, ctx) {
       await waitTabReadable(created.id, ctx.signal);
       const blocked = await switchWorkingTab(created, ctx, { focus: false });
       if (blocked) return blocked;
-      return `已在后台打开并设为当前工作标签页 [${created.id}] ${args.url}。后续不带 tabId 的工具默认读这一页。`;
+      const pdfHint = pdfUrlFromTabUrl(args.url) ? "（这是 PDF，扩展会直接解析 PDF 正文，用 read_page 读取并传 start 翻页即可）" : "";
+      return `已在后台打开并设为当前工作标签页 [${created.id}] ${args.url}。${pdfHint}后续不带 tabId 的工具默认读这一页。`;
     }
     case "switch_tab": {
       let target = null;

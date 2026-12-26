@@ -139,25 +139,111 @@
     }
   }
 
+  // 不能简单取第一个 .content：Drupal/HighWire（如 JNeurosci）每个区块都叫 .content clearfix，
+  // 第一个命中的是顶部菜单。改为候选集按「段落文本加分、链接文字扣分」评分，选出真正的正文容器。
+  const SPECIFIC_ROOT_SELECTOR = [
+    "article", "main", "[role='main']",
+    ".highwire-markup", ".article.fulltext-view", ".fulltext-view",
+    ".article-body", ".article-content", "#article-content", ".content-body",
+    ".entry-content", ".post-content", ".markdown-body", "#content", "#main"
+  ].join(",");
+  const GENERIC_ROOT_SELECTOR = ".content, .main, #wrapper-content, .page-content";
+  const CHROME_CLONE_STRIP = "script,style,noscript,svg,nav,header,footer,aside,form,[role='navigation'],[role='banner'],[role='contentinfo'],[hidden],[aria-hidden='true']";
+
+  function nodeText(el) {
+    return (el.innerText || el.textContent || "").trim();
+  }
+
+  function scoreReadableRoot(el) {
+    const text = nodeText(el);
+    if (!text) return 0;
+    let linkLen = 0;
+    for (const a of el.querySelectorAll("a")) linkLen += nodeText(a).length;
+    linkLen = Math.min(text.length, linkLen);
+    let paraLen = 0;
+    for (const p of el.querySelectorAll("p")) {
+      if (p.closest("nav,header,footer,aside,[role='navigation']")) continue;
+      paraLen += nodeText(p).length;
+    }
+    let score = paraLen * 3 + text.length - linkLen * 3;
+    const desc = `${el.id || ""} ${el.className || ""}`;
+    if (el.matches("nav,[role='navigation']") || /(^|\s)[\w-]*(menu|navbar|nav-bar|sidebar|header|footer)[\w-]*(\s|$)/i.test(desc)) {
+      score *= 0.1;
+    }
+    if (el.matches(".highwire-markup,.fulltext-view,article,.article-body,.article-content,[role='main']")) score *= 1.2;
+    else if (el.tagName === "MAIN") score *= 1.1;
+    return score;
+  }
+
+  let rootCache = null;
   function readableRoot() {
-    return [
-      document.querySelector("main"),
-      document.querySelector("article"),
-      document.querySelector("#content"),
-      document.querySelector(".content"),
-      document.body,
-      document.documentElement
-    ].find(Boolean);
+    if (rootCache && rootCache.href === location.href && Date.now() - rootCache.at < 5000 && rootCache.el.isConnected) {
+      return rootCache.el;
+    }
+    const cands = [];
+    const seen = new Set();
+    const add = (el) => {
+      if (el && !seen.has(el) && cands.length < 90) {
+        seen.add(el);
+        cands.push(el);
+      }
+    };
+    document.querySelectorAll(SPECIFIC_ROOT_SELECTOR).forEach(add);
+    document.querySelectorAll(GENERIC_ROOT_SELECTOR).forEach(add);
+    let best = null;
+    let bestScore = 0;
+    for (const el of cands) {
+      const score = scoreReadableRoot(el);
+      if (score > bestScore) {
+        bestScore = score;
+        best = el;
+      }
+    }
+    if (!best) {
+      best = [document.body, document.documentElement].find(Boolean);
+    }
+    if (best) rootCache = { el: best, at: Date.now(), href: location.href };
+    return best;
   }
 
   function extractPageText() {
     const root = readableRoot();
+    if (!root) return "";
     const clone = root.cloneNode(true);
-    clone.querySelectorAll("script,style,noscript,svg").forEach((n) => n.remove());
-    if (root === document.body || root === document.documentElement) {
-      clone.querySelectorAll("nav,header,footer").forEach((n) => n.remove());
+    clone.querySelectorAll(CHROME_CLONE_STRIP).forEach((n) => n.remove());
+    // 注意：clone 不在文档树里，innerText 会退化成 textContent 丢掉段落换行；
+    // 显式给块级元素和 br 补换行后读 textContent，摘要/各节之间才有可读分段。
+    clone.querySelectorAll("br").forEach((n) => n.replaceWith("\n"));
+    clone.querySelectorAll("p,h1,h2,h3,h4,h5,h6,li,tr,section,article,blockquote,pre,figcaption").forEach((n) => n.append("\n"));
+    return (clone.textContent || "")
+      .replace(/[ \t\f\v]+/g, " ")
+      .replace(/ *\n */g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  // 只把「本身就是 PDF 文档 / Chrome PDF 插件页」的标签页判为 PDF，
+  // 避免正文页底部嵌了 PDF 预览框时被误判（那种仍读 HTML 正文）。
+  function detectPdfPage() {
+    const path = (() => {
+      try { return new URL(location.href).pathname.toLowerCase(); } catch { return ""; }
+    })();
+    const urlLooksPdf = /\.pdf$/i.test(path);
+    const bodyLen = (document.body?.innerText || "").trim().length;
+    const pluginEmbed = document.querySelector("embed#plugin, embed[type='application/pdf'], object[type='application/pdf']");
+    const isPdf = document.contentType === "application/pdf" || (!!pluginEmbed && bodyLen < 300) || (urlLooksPdf && bodyLen < 300);
+    if (!isPdf) return { ok: true, isPdf: false };
+    let pdfUrl = location.href;
+    const src = pluginEmbed?.getAttribute("src") || pluginEmbed?.getAttribute("data") || "";
+    if (src && !/^(blob|data):/i.test(src)) {
+      try {
+        const u = new URL(src, location.href);
+        if (/^https?:$|^file:$/.test(u.protocol)) pdfUrl = u.href;
+      } catch {
+        /* 用 location.href */
+      }
     }
-    return (clone.innerText || clone.textContent || "").replace(/\s+/g, " ").trim();
+    return { ok: true, isPdf: true, pdfUrl, url: location.href };
   }
 
   // 页面文本快照：read_page 与 search_page 必须基于同一份文本，
@@ -167,6 +253,7 @@
 
   function invalidateSnapshot() {
     snapshot = null;
+    rootCache = null;
   }
   window.addEventListener("load", invalidateSnapshot);
   window.addEventListener("popstate", invalidateSnapshot);
@@ -455,6 +542,7 @@
         extractPage(!!msg.withImages, msg.start, msg.maxLength).then(sendResponse, (err) => sendResponse({ ok: false, error: err.message }));
         return true;
       }
+      if (msg.type === "DETECT_PDF") return sendResponse(detectPdfPage());
       if (msg.type === "EXTRACT_LINKS") return sendResponse(extractLinks());
       if (msg.type === "LIST_IMAGES") return sendResponse(listPageImages());
       if (msg.type === "GET_IMAGE") {

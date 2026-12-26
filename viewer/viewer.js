@@ -186,7 +186,7 @@ async function init() {
   fileName = decodeURIComponent(src.split("/").pop().split("?")[0] || "document.pdf");
   els.title.textContent = fileName;
   try {
-    const res = await fetch(src);
+    const res = await fetch(src, { credentials: "include" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     loadPdf(await res.arrayBuffer(), fileName);
   } catch (err) {
