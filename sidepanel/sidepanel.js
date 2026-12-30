@@ -34,6 +34,13 @@ const els = {
   modelLabel: $("modelLabel"),
   btnContext: $("btnContext"),
   contextPopover: $("contextPopover"),
+  btnCurrentContext: $("btnCurrentContext"),
+  currentContextPopover: $("currentContextPopover"),
+  currentContextTitle: $("currentContextTitle"),
+  currentContextStatus: $("currentContextStatus"),
+  currentContextInclude: $("currentContextInclude"),
+  currentContextBody: $("currentContextBody"),
+  btnCloseCurrentContext: $("btnCloseCurrentContext"),
   contextTriggerValue: $("contextTriggerValue"),
   contextPercent: $("contextPercent"),
   contextProgress: $("contextProgress"),
@@ -80,6 +87,8 @@ let selectedSkillIds = [];
 let historyExportId = null;
 let composerLocked = false;
 let contextUsage = null;
+let currentTab = null;
+let currentPageStatus = null;
 const popupTimers = new WeakMap();
 
 function language() {
@@ -250,6 +259,7 @@ function renderSkillContext() {
   els.skillPicker.querySelectorAll("[data-id]").forEach((button) => {
     button.addEventListener("click", () => toggleSkill(button.dataset.id));
   });
+  renderCurrentContext();
 }
 
 function updateSkillsAfterSelection({ focus = true, close = false } = {}) {
@@ -359,6 +369,104 @@ function closeContextPopover() {
   els.btnContext.setAttribute("aria-expanded", "false");
 }
 
+function currentPageName() {
+  const title = currentTab?.title?.trim();
+  if (title) return title;
+  try {
+    return new URL(currentTab?.url || "").hostname || t("未命名页面", language());
+  } catch {
+    return t("未命名页面", language());
+  }
+}
+
+function isReadablePageUrl(value) {
+  if (!value) return false;
+  // 与后台 isRestrictedUrl 对齐：自带 PDF 阅读器和 Chrome 内置 PDF 标签页可走 PDF 通道。
+  if (value.startsWith(chrome.runtime.getURL("viewer/index.html"))) return true;
+  if (value.startsWith("chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/")) return true;
+  return !/^(chrome|edge|about|brave|opera|vivaldi|chrome-extension|devtools|view-source):/i.test(value)
+    && !value.startsWith("https://chrome.google.com/webstore")
+    && !value.startsWith("https://chromewebstore.google.com");
+}
+
+function effectiveIncludePage() {
+  if (!els.includePage.checked) return false;
+  const skills = selectedSkills();
+  return skills.length ? skills.some((skill) => skill.tools?.readPage) : state.settings.readPageByDefault;
+}
+
+function currentContextState() {
+  if (!currentTab?.id || !isReadablePageUrl(currentTab.url)) return { key: "off", label: t("未检测到可读页面", language()) };
+  if (!effectiveIncludePage()) return { key: "off", label: t("当前页未启用", language()) };
+  if (currentPageStatus?.tabId === currentTab.id && currentPageStatus?.url === currentTab.url) {
+    if (currentPageStatus.status === "ready") return { key: "ready", label: t("已读取", language()) };
+    if (currentPageStatus.status === "error") return { key: "error", label: t("读取失败", language()) };
+  }
+  return { key: "pending", label: t("发送时尝试附带", language()) };
+}
+
+function renderCurrentContextBody(status) {
+  const rows = [];
+  const section = (title, items) => {
+    if (!items.length) return;
+    rows.push(`<section class="current-context-section"><div class="current-context-section-title">${escapeAttr(title)}</div>${items.join("")}</section>`);
+  };
+  const row = (title, meta = "") => `<div class="current-context-row"><div class="current-context-row-main"><span class="current-context-row-title">${escapeAttr(title)}</span>${meta ? `<span class="current-context-row-meta">${escapeAttr(meta)}</span>` : ""}</div></div>`;
+
+  if (currentTab?.id && isReadablePageUrl(currentTab.url)) {
+    section(t("当前页", language()), [row(currentPageName(), `${status.label}${currentTab.url ? ` · ${currentTab.url}` : ""}`)]);
+  }
+  section(t("其他标签页", language()), extraTabs.map((tab) => row(tab.title || tab.url, tab.url)));
+  section(t("图片或文件", language()), attachments.map((file) => row(file.name, file.kind === "pdf" ? "PDF" : file.kind === "image" ? t("图片或文件", language()) : "")));
+  section(t("本次发送技能", language()), selectedSkills().map((skill) => row(`/${skill.slash || skill.name}`, skill.description || "")));
+  const conv = state.conversations.find((item) => item.id === activeId);
+  section(t("当前对话", language()), [row(conv?.title || t("新对话", language()))]);
+  if (!rows.length) rows.push(`<div class="current-context-empty">${escapeAttr(t("暂无附加内容", language()))}</div>`);
+  els.currentContextBody.innerHTML = rows.join("");
+}
+
+function renderCurrentContext() {
+  if (!els.btnCurrentContext) return;
+  const status = currentContextState();
+  const title = currentTab?.id && isReadablePageUrl(currentTab.url) ? currentPageName() : t("未检测到可读页面", language());
+  els.currentContextTitle.textContent = title;
+  els.currentContextStatus.dataset.state = status.key;
+  els.currentContextStatus.innerHTML = `<i></i><span>${escapeAttr(status.label)}</span>`;
+  els.btnCurrentContext.title = `${title} · ${status.label}`;
+  els.btnCurrentContext.setAttribute("aria-label", `${t("当前上下文", language())}：${title} · ${status.label}`);
+  const skills = selectedSkills();
+  const blockedBySkill = skills.length > 0 && !skills.some((skill) => skill.tools?.readPage);
+  els.currentContextInclude.checked = effectiveIncludePage();
+  els.currentContextInclude.disabled = blockedBySkill;
+  els.currentContextInclude.title = blockedBySkill ? t("当前技能不读取页面", language()) : t("默认附带当前页内容", language());
+  renderCurrentContextBody(status);
+}
+
+async function refreshCurrentTab() {
+  try {
+    let [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id) [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (currentTab?.id !== tab?.id || currentTab?.url !== tab?.url) currentPageStatus = null;
+    currentTab = tab ? { id: tab.id, title: tab.title || "", url: tab.url || "" } : null;
+  } catch {
+    currentTab = null;
+    currentPageStatus = null;
+  }
+  renderCurrentContext();
+}
+
+function openCurrentContextPopover() {
+  renderCurrentContext();
+  showPopup(els.currentContextPopover);
+  els.btnCurrentContext.setAttribute("aria-expanded", "true");
+}
+
+function closeCurrentContextPopover({ restoreFocus = false } = {}) {
+  hidePopup(els.currentContextPopover);
+  els.btnCurrentContext.setAttribute("aria-expanded", "false");
+  if (restoreFocus) els.btnCurrentContext.focus();
+}
+
 function setComposerLocked(on) {
   composerLocked = on;
   els.input.disabled = on;
@@ -418,6 +526,7 @@ function maybeScrollToBottom() {
 
 function renderConv(conv) {
   renderContextUsage(conv?.contextUsage || null);
+  renderCurrentContext();
   if (!conv || !conv.messages?.length) {
     emptyView();
     return;
@@ -656,6 +765,7 @@ async function forkFrom(msgId) {
   if (idx < 0) return;
   const fork = newConversation({
     title: `${conv.title || "对话"}（分叉）`,
+    titleSource: conv.titleSource || "heuristic",
     providerId: conv.providerId,
     model: conv.model,
     skillId: conv.skillId,
@@ -880,6 +990,14 @@ function toolSummary(name, content, args) {
 }
 
 function onPort(msg) {
+  if (msg.type === "page_context") {
+    const page = (msg.pages || []).find((item) => item.tabId === currentTab?.id);
+    if (page) {
+      currentTab = { ...currentTab, title: page.title || currentTab.title, url: page.url || currentTab.url };
+      currentPageStatus = { tabId: page.tabId, url: page.url || currentTab.url, status: page.status };
+    }
+    renderCurrentContext();
+  }
   if (msg.type === "compacting") {
     setComposerLocked(true);
     showWorking(t("正在压缩上下文", language()));
@@ -988,6 +1106,7 @@ function onPort(msg) {
       if (am?.role === "assistant" && am.content && el) attachMsgFooter(el, am);
     }
     renderHistory();
+    renderCurrentContext();
   }
   if (msg.type === "error") {
     setBusy(false);
@@ -1018,6 +1137,7 @@ function renderChips() {
       renderChips();
     });
   });
+  renderCurrentContext();
 }
 
 function openAttachmentMenu() {
@@ -1321,6 +1441,7 @@ function newChat() {
   attachments = [];
   renderContextUsage(null);
   renderChips();
+  renderCurrentContext();
   emptyView();
 }
 
@@ -1344,8 +1465,28 @@ async function init() {
   renderConv(conv);
   renderContextUsage(conv?.contextUsage || null);
   renderHistory();
+  await refreshCurrentTab();
 
   $("btnNew").addEventListener("click", newChat);
+  els.btnCurrentContext.addEventListener("click", () => {
+    if (els.currentContextPopover.classList.contains("hidden")) openCurrentContextPopover();
+    else closeCurrentContextPopover();
+  });
+  els.btnCloseCurrentContext.addEventListener("click", () => closeCurrentContextPopover({ restoreFocus: true }));
+  els.currentContextInclude.addEventListener("change", () => {
+    els.includePage.checked = els.currentContextInclude.checked;
+    currentPageStatus = null;
+    state.settings.readPageByDefault = els.includePage.checked;
+    saveSettings({ readPageByDefault: els.includePage.checked });
+    renderCurrentContext();
+  });
+  chrome.tabs.onActivated.addListener(refreshCurrentTab);
+  chrome.tabs.onRemoved.addListener(refreshCurrentTab);
+  chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+    if (changeInfo.status === "loading") currentPageStatus = null;
+    if (changeInfo.title || changeInfo.url || changeInfo.status) refreshCurrentTab();
+  });
+  chrome.windows.onFocusChanged.addListener(refreshCurrentTab);
   $("btnHistory").addEventListener("click", () => {
     if (els.history.classList.contains("hidden")) showPopup(els.history);
     else hidePopup(els.history);
@@ -1381,6 +1522,13 @@ async function init() {
     if (!e.target.closest(".attachment-menu") && !e.target.closest("#btnAdd")) closeAttachmentMenu();
     if (!e.target.closest("#history") && !e.target.closest("#btnHistory")) hidePopup(els.history);
     if (!e.target.closest(".context-meter-wrap")) closeContextPopover();
+    if (!e.target.closest(".current-context-wrap")) closeCurrentContextPopover();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !els.currentContextPopover.classList.contains("hidden")) {
+      e.preventDefault();
+      closeCurrentContextPopover({ restoreFocus: true });
+    }
   });
   $("btnSend").addEventListener("click", send);
   $("btnStop").addEventListener("click", () => ensurePort().postMessage({ type: "stop" }));
@@ -1400,8 +1548,10 @@ async function init() {
     saveSettings({ thinkingDefault: els.thinking.checked });
   });
   els.includePage.addEventListener("change", () => {
+    currentPageStatus = null;
     state.settings.readPageByDefault = els.includePage.checked;
     saveSettings({ readPageByDefault: els.includePage.checked });
+    renderCurrentContext();
   });
   els.historySearch.addEventListener("input", renderHistory);
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -1417,6 +1567,7 @@ async function init() {
       fillSkills();
       renderConv(state.conversations.find((c) => c.id === activeId));
       renderHistory();
+      renderCurrentContext();
     }
   });
 

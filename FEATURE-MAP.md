@@ -32,6 +32,7 @@
 | 分叉对话 | `forkFrom` |
 | 发送消息（含编辑截断、本地气泡） | `send` |
 | 流式输出接收（delta/思考/工具/完成） | `onPort` + `upsertById` + `streamBuf` |
+| 当前上下文栏（页面/附件/技能/对话详情） | `refreshCurrentTab` / `renderCurrentContext` / `openCurrentContextPopover`；页面状态走 `page_context` |
 | 等待首个响应的加载转圈 | `showWorking` / `hideWorking`（样式 `.working` / `.spinner`） |
 | 工具调用一句话摘要 | `toolSummary` |
 | 思考/工具过程折叠成「过程」条 | `collapseTrace` |
@@ -50,6 +51,7 @@
 | 功能 | 锚点 |
 |---|---|
 | 聊天主流程（组上下文→调模型→回推流） | `handleChat` |
+| 首轮回答后生成短标题（额外模型请求，失败回退） | `shouldGenerateConversationTitle` / `createConversationTitle` / `cleanConversationTitle` |
 | 编辑消息时后台截断会话 | `handleChat` 里 `req.editMessageId` 分支 |
 | 工具分发（读页面/搜索/点击/填写等） | `runTool` |
 | 技能决定可用哪些工具 | `toolNamesFor` |
@@ -85,7 +87,7 @@
 | 功能 | 文件 / 锚点 |
 |---|---|
 | 界面文案翻译（zh→en 词表） | `i18n.js` 顶部 `COPY.en`，加新文案改这里 |
-| 状态存储与读写 | `storage.js`：`loadState` / `saveState` / `upsertConversation` |
+| 状态存储与读写 | `storage.js`：`loadState` / `saveState` / `upsertConversation` / `newConversation` |
 | 默认技能定义 | `storage.js`：`defaultSkills` |
 | 数据迁移（老版本状态升级） | `storage.js`：`migrate` |
 | 导入导出数据包 | `storage.js`：`exportBundle` / `importBundle` |

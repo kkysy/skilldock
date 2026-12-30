@@ -250,6 +250,7 @@ export function newConversation(partial = {}) {
   return {
     id: uid("conv"),
     title: partial.title || "新对话",
+    titleSource: partial.titleSource || "heuristic",
     createdAt: t,
     updatedAt: t,
     providerId: partial.providerId || null,
@@ -290,6 +291,7 @@ export function exportBundle(state) {
   const conversations = (state.conversations || []).map((conv) => ({
     id: conv.id,
     title: conv.title,
+    titleSource: conv.titleSource,
     createdAt: conv.createdAt,
     updatedAt: conv.updatedAt,
     providerId: conv.providerId,
