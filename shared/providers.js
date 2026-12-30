@@ -412,7 +412,7 @@ async function* streamOpenAI({ provider, model, messages, toolNames, thinking, s
         usage: {
           prompt: ev.usage.prompt_tokens,
           completion: ev.usage.completion_tokens,
-          cached: ev.usage.prompt_tokens_details?.cached_tokens || 0
+          cached: ev.usage.prompt_tokens_details?.cached_tokens ?? ev.usage.prompt_cache_hit_tokens
         }
       };
     }
@@ -545,7 +545,8 @@ async function* streamAnthropic({ provider, model, messages, toolNames, thinking
     if (ev.type === "message_start" && ev.message?.usage) {
       const u = ev.message.usage;
       usageAcc.prompt = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
-      usageAcc.cached = u.cache_read_input_tokens || 0;
+      usageAcc.cached = u.cache_read_input_tokens;
+      usageAcc.cacheWrite = u.cache_creation_input_tokens;
     }
     if (ev.type === "message_delta" && ev.usage) {
       usageAcc.completion = ev.usage.output_tokens;
@@ -576,7 +577,7 @@ async function* streamAnthropic({ provider, model, messages, toolNames, thinking
   if (calls.length && !toolUse) throw streamError("工具调用缺少完整的 tool_use 结束状态");
   if (toolUse && calls.length) yield { type: "tool_calls", calls: validateToolCalls(calls) };
   if (usageAcc.prompt != null || usageAcc.completion != null) {
-    yield { type: "usage", usage: { prompt: usageAcc.prompt, completion: usageAcc.completion, cached: usageAcc.cached || 0 } };
+    yield { type: "usage", usage: usageAcc };
   }
 }
 
@@ -647,8 +648,9 @@ async function* streamGemini({ provider, model, messages, toolNames, thinking, s
         type: "usage",
         usage: {
           prompt: ev.usageMetadata.promptTokenCount,
-          completion: (ev.usageMetadata.candidatesTokenCount || 0) + (ev.usageMetadata.thoughtsTokenCount || 0),
-          cached: ev.usageMetadata.cachedContentTokenCount || 0
+          completion: ev.usageMetadata.candidatesTokenCount == null && ev.usageMetadata.thoughtsTokenCount == null
+            ? undefined : (ev.usageMetadata.candidatesTokenCount || 0) + (ev.usageMetadata.thoughtsTokenCount || 0),
+          cached: ev.usageMetadata.cachedContentTokenCount
         }
       };
     }

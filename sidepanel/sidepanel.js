@@ -1,5 +1,7 @@
+import { createStreamRenderer } from "./stream-renderer.js";
+import { createUsageChart } from "./usage-chart.js";
 import {
-  loadState,
+  loadState, loadPanelState,
   saveSettings,
   findProvider,
   deleteConversation,
@@ -34,14 +36,6 @@ const els = {
   modelLabel: $("modelLabel"),
   btnContext: $("btnContext"),
   contextPopover: $("contextPopover"),
-  btnCurrentContext: $("btnCurrentContext"),
-  currentContextPopover: $("currentContextPopover"),
-  currentContextTitle: $("currentContextTitle"),
-  currentContextStatus: $("currentContextStatus"),
-  currentContextInclude: $("currentContextInclude"),
-  currentContextBody: $("currentContextBody"),
-  btnCloseCurrentContext: $("btnCloseCurrentContext"),
-  contextTriggerValue: $("contextTriggerValue"),
   contextPercent: $("contextPercent"),
   contextProgress: $("contextProgress"),
   contextUsageText: $("contextUsageText"),
@@ -87,9 +81,9 @@ let selectedSkillIds = [];
 let historyExportId = null;
 let composerLocked = false;
 let contextUsage = null;
-let currentTab = null;
-let currentPageStatus = null;
 const popupTimers = new WeakMap();
+
+const usageChart = createUsageChart(els.btnContext, $("usageDetail"), language, compactTokenCount);
 
 function language() {
   return normalizeLanguage(state?.settings?.language);
@@ -259,7 +253,6 @@ function renderSkillContext() {
   els.skillPicker.querySelectorAll("[data-id]").forEach((button) => {
     button.addEventListener("click", () => toggleSkill(button.dataset.id));
   });
-  renderCurrentContext();
 }
 
 function updateSkillsAfterSelection({ focus = true, close = false } = {}) {
@@ -319,6 +312,8 @@ function ensurePort() {
 function setBusy(on) {
   streaming = on;
   if (!on) {
+    renderer.finish();
+    usageChart.cancel();
     setComposerLocked(false);
     pendingPerm = null;
     hidePopup(els.perm);
@@ -343,19 +338,12 @@ function renderContextUsage(usage = contextUsage) {
   const estimated = Math.max(0, Number(contextUsage?.estimatedTokens) || 0);
   const tokens = actual || estimated;
   const percent = Math.min(100, Math.max(0, actual ? (tokens / limit * 100) : (Number(contextUsage?.percent) || (tokens / limit * 100))));
-  const isEn = language() === "en";
   let label = `${compactTokenCount(tokens)} / ${compactTokenCount(limit)} tokens`;
-  if (actual) label += isEn ? " (actual)" : "（实测）";
-  const percentage = `${percent < 1 && tokens ? percent.toFixed(1) : Math.round(percent)}%`;
-  els.contextTriggerValue.textContent = percentage;
+  if (estimated && !actual) label = "≈ " + label;
+  const percentage = `${percent < 10 && tokens ? Number(percent.toFixed(1)) : Math.round(percent)}%`;
   els.contextPercent.textContent = percentage;
   els.contextProgress.style.width = `${percent}%`;
   els.contextUsageText.textContent = label;
-  let title = isEn ? `Context: ${label} (${percentage})` : `上下文：${label}（${percentage}）`;
-  const cached = Math.max(0, Number(contextUsage?.cachedTokens) || 0);
-  if (cached) title += isEn ? `\nCache hit: ${compactTokenCount(cached)} tokens` : `\n缓存命中：${compactTokenCount(cached)} tokens`;
-  els.btnContext.title = title;
-  els.btnContext.setAttribute("aria-label", title);
 }
 
 function openContextPopover() {
@@ -367,104 +355,6 @@ function openContextPopover() {
 function closeContextPopover() {
   hidePopup(els.contextPopover);
   els.btnContext.setAttribute("aria-expanded", "false");
-}
-
-function currentPageName() {
-  const title = currentTab?.title?.trim();
-  if (title) return title;
-  try {
-    return new URL(currentTab?.url || "").hostname || t("未命名页面", language());
-  } catch {
-    return t("未命名页面", language());
-  }
-}
-
-function isReadablePageUrl(value) {
-  if (!value) return false;
-  // 与后台 isRestrictedUrl 对齐：自带 PDF 阅读器和 Chrome 内置 PDF 标签页可走 PDF 通道。
-  if (value.startsWith(chrome.runtime.getURL("viewer/index.html"))) return true;
-  if (value.startsWith("chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/")) return true;
-  return !/^(chrome|edge|about|brave|opera|vivaldi|chrome-extension|devtools|view-source):/i.test(value)
-    && !value.startsWith("https://chrome.google.com/webstore")
-    && !value.startsWith("https://chromewebstore.google.com");
-}
-
-function effectiveIncludePage() {
-  if (!els.includePage.checked) return false;
-  const skills = selectedSkills();
-  return skills.length ? skills.some((skill) => skill.tools?.readPage) : state.settings.readPageByDefault;
-}
-
-function currentContextState() {
-  if (!currentTab?.id || !isReadablePageUrl(currentTab.url)) return { key: "off", label: t("未检测到可读页面", language()) };
-  if (!effectiveIncludePage()) return { key: "off", label: t("当前页未启用", language()) };
-  if (currentPageStatus?.tabId === currentTab.id && currentPageStatus?.url === currentTab.url) {
-    if (currentPageStatus.status === "ready") return { key: "ready", label: t("已读取", language()) };
-    if (currentPageStatus.status === "error") return { key: "error", label: t("读取失败", language()) };
-  }
-  return { key: "pending", label: t("发送时尝试附带", language()) };
-}
-
-function renderCurrentContextBody(status) {
-  const rows = [];
-  const section = (title, items) => {
-    if (!items.length) return;
-    rows.push(`<section class="current-context-section"><div class="current-context-section-title">${escapeAttr(title)}</div>${items.join("")}</section>`);
-  };
-  const row = (title, meta = "") => `<div class="current-context-row"><div class="current-context-row-main"><span class="current-context-row-title">${escapeAttr(title)}</span>${meta ? `<span class="current-context-row-meta">${escapeAttr(meta)}</span>` : ""}</div></div>`;
-
-  if (currentTab?.id && isReadablePageUrl(currentTab.url)) {
-    section(t("当前页", language()), [row(currentPageName(), `${status.label}${currentTab.url ? ` · ${currentTab.url}` : ""}`)]);
-  }
-  section(t("其他标签页", language()), extraTabs.map((tab) => row(tab.title || tab.url, tab.url)));
-  section(t("图片或文件", language()), attachments.map((file) => row(file.name, file.kind === "pdf" ? "PDF" : file.kind === "image" ? t("图片或文件", language()) : "")));
-  section(t("本次发送技能", language()), selectedSkills().map((skill) => row(`/${skill.slash || skill.name}`, skill.description || "")));
-  const conv = state.conversations.find((item) => item.id === activeId);
-  section(t("当前对话", language()), [row(conv?.title || t("新对话", language()))]);
-  if (!rows.length) rows.push(`<div class="current-context-empty">${escapeAttr(t("暂无附加内容", language()))}</div>`);
-  els.currentContextBody.innerHTML = rows.join("");
-}
-
-function renderCurrentContext() {
-  if (!els.btnCurrentContext) return;
-  const status = currentContextState();
-  const title = currentTab?.id && isReadablePageUrl(currentTab.url) ? currentPageName() : t("未检测到可读页面", language());
-  els.currentContextTitle.textContent = title;
-  els.currentContextStatus.dataset.state = status.key;
-  els.currentContextStatus.innerHTML = `<i></i><span>${escapeAttr(status.label)}</span>`;
-  els.btnCurrentContext.title = `${title} · ${status.label}`;
-  els.btnCurrentContext.setAttribute("aria-label", `${t("当前上下文", language())}：${title} · ${status.label}`);
-  const skills = selectedSkills();
-  const blockedBySkill = skills.length > 0 && !skills.some((skill) => skill.tools?.readPage);
-  els.currentContextInclude.checked = effectiveIncludePage();
-  els.currentContextInclude.disabled = blockedBySkill;
-  els.currentContextInclude.title = blockedBySkill ? t("当前技能不读取页面", language()) : t("默认附带当前页内容", language());
-  renderCurrentContextBody(status);
-}
-
-async function refreshCurrentTab() {
-  try {
-    let [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id) [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (currentTab?.id !== tab?.id || currentTab?.url !== tab?.url) currentPageStatus = null;
-    currentTab = tab ? { id: tab.id, title: tab.title || "", url: tab.url || "" } : null;
-  } catch {
-    currentTab = null;
-    currentPageStatus = null;
-  }
-  renderCurrentContext();
-}
-
-function openCurrentContextPopover() {
-  renderCurrentContext();
-  showPopup(els.currentContextPopover);
-  els.btnCurrentContext.setAttribute("aria-expanded", "true");
-}
-
-function closeCurrentContextPopover({ restoreFocus = false } = {}) {
-  hidePopup(els.currentContextPopover);
-  els.btnCurrentContext.setAttribute("aria-expanded", "false");
-  if (restoreFocus) els.btnCurrentContext.focus();
 }
 
 function setComposerLocked(on) {
@@ -525,8 +415,9 @@ function maybeScrollToBottom() {
 }
 
 function renderConv(conv) {
+  renderer.finish();
+  usageChart.reset(conv);
   renderContextUsage(conv?.contextUsage || null);
-  renderCurrentContext();
   if (!conv || !conv.messages?.length) {
     emptyView();
     return;
@@ -547,7 +438,7 @@ function renderConv(conv) {
         id: m.id,
         role: "tool",
         content: toolSummary(m.name, m.content, toolArgs[m.toolCallId])
-      });
+      }, false);
       continue;
     }
     if (m.role === "user" && m.fromTool) {
@@ -555,9 +446,9 @@ function renderConv(conv) {
       addToolImageCard(m.id, m.images);
       continue;
     }
-    if (m.thinking) addMsgEl({ id: `think-${m.id}`, role: "think", content: m.thinking });
+    if (m.thinking) addMsgEl({ id: `think-${m.id}`, role: "think", content: m.thinking }, false);
     if (m.role === "assistant" && !m.content && m.toolCalls?.length) continue;
-    const el = addMsgEl(m);
+    const el = addMsgEl(m, false);
     if (m.role === "user" || m.role === "assistant") attachMsgActions(el, m);
     if (m.role === "user") attachUserFooter(el, m, m.id === latestUserId);
     if (m.role === "assistant" && m.content && !m.toolCalls?.length) attachMsgFooter(el, m);
@@ -773,7 +664,7 @@ async function forkFrom(msgId) {
     messages: JSON.parse(JSON.stringify(conv.messages.slice(0, idx + 1)))
   });
   await upsertConversation(fork);
-  state = await loadState();
+  state = await loadPanelState(fork.id);
   activeId = fork.id;
   renderConv(fork);
   renderHistory();
@@ -823,7 +714,7 @@ function addToolImageCard(id, images) {
   return el;
 }
 
-function addMsgEl(m) {
+function addMsgEl(m, scroll = true) {
   const el = document.createElement("article");
   el.className = `msg ${m.role}`;
   el.dataset.id = m.id;
@@ -833,7 +724,7 @@ function addMsgEl(m) {
   el.innerHTML = m.role === "user" ? `<div class="user-bubble">${content}</div>` : content;
   els.messages.appendChild(el);
   if (m.role === "user") setupUserCollapse(el);
-  maybeScrollToBottom();
+  if (scroll) maybeScrollToBottom();
   return el;
 }
 
@@ -867,23 +758,20 @@ function escapeText(s) {
   return d.innerHTML.replace(/\n/g, "<br>");
 }
 
-function upsertById(id, role, html) {
+function streamElement(id, role) {
   if (els.messages.querySelector(".empty")) els.messages.innerHTML = "";
   let el = els.messages.querySelector(`[data-id="${id}"]`);
-  if (!el) el = addMsgEl({ id, role, content: "" });
+  if (!el) el = addMsgEl({ id, role, content: "" }, false);
   if (role === "assistant") el.classList.add("streaming");
-  el.querySelector(".body").innerHTML = html;
-  maybeScrollToBottom();
   return el;
 }
 
-const streamBuf = { id: null, seq: 0, elId: null, text: "", thinking: "", afterTools: false };
+const renderer = createStreamRenderer(streamElement, maybeScrollToBottom);
+const streamBuf = { id: null, seq: 0, elId: null, afterTools: false };
 
 function beginSegment() {
   streamBuf.seq += 1;
   streamBuf.elId = `${streamBuf.id}_${streamBuf.seq}`;
-  streamBuf.text = "";
-  streamBuf.thinking = "";
   streamBuf.afterTools = false;
   return streamBuf.elId;
 }
@@ -990,13 +878,11 @@ function toolSummary(name, content, args) {
 }
 
 function onPort(msg) {
-  if (msg.type === "page_context") {
-    const page = (msg.pages || []).find((item) => item.tabId === currentTab?.id);
-    if (page) {
-      currentTab = { ...currentTab, title: page.title || currentTab.title, url: page.url || currentTab.url };
-      currentPageStatus = { tabId: page.tabId, url: page.url || currentTab.url, status: page.status };
-    }
-    renderCurrentContext();
+  if (msg.type === "call_usage") {
+    usageChart.update(msg.sample, msg.final);
+    const key = msg.sample.estimatedInput ? "estimatedTokens" : "actualTokens";
+    if (msg.sample.prompt !== contextUsage?.[key]) renderContextUsage({ [key]: msg.sample.prompt });
+    return;
   }
   if (msg.type === "compacting") {
     setComposerLocked(true);
@@ -1009,6 +895,7 @@ function onPort(msg) {
   }
   if (msg.type === "conversation") {
     if (msg.contextUsage) renderContextUsage(msg.contextUsage);
+    usageChart.reset(msg.conversation);
     activeId = msg.conversation.id;
     state.activeConversationId = activeId;
     const i = state.conversations.findIndex((c) => c.id === activeId);
@@ -1038,29 +925,16 @@ function onPort(msg) {
     streamBuf.id = msg.id;
     streamBuf.seq = 0;
     streamBuf.elId = null;
-    streamBuf.text = "";
-    streamBuf.thinking = "";
     streamBuf.afterTools = false;
     if (els.messages.querySelector(".empty")) els.messages.innerHTML = "";
   }
-  if (msg.type === "delta") {
+  if (msg.type === "delta" || msg.type === "thinking") {
     hideWorking();
-    const id = ensureSegment();
-    streamBuf.text += msg.text;
-    upsertById(id, "assistant", renderMarkdown(streamBuf.text));
-  }
-  if (msg.type === "thinking") {
-    hideWorking();
-    const id = ensureSegment();
-    streamBuf.thinking += msg.text;
-    upsertById(`think-${id}`, "think", escapeText(streamBuf.thinking));
-    const thinkEl = els.messages.querySelector(`[data-id="think-${id}"]`);
-    const answerEl = els.messages.querySelector(`[data-id="${id}"]`);
-    if (thinkEl && answerEl && thinkEl.compareDocumentPosition(answerEl) & Node.DOCUMENT_POSITION_PRECEDING) {
-      answerEl.before(thinkEl);
-    }
+    renderer.push(ensureSegment(), msg.type, msg.text);
+    return;
   }
   if (msg.type === "tool") {
+    renderer.finish();
     streamBuf.afterTools = true;
     if (msg.cached) return;
     hideWorking();
@@ -1078,6 +952,7 @@ function onPort(msg) {
     maybeScrollToBottom();
   }
   if (msg.type === "toolimg") {
+    renderer.finish();
     streamBuf.afterTools = true;
     hideWorking();
     addToolImageCard(msg.id, msg.images);
@@ -1097,6 +972,7 @@ function onPort(msg) {
       const i = state.conversations.findIndex((c) => c.id === msg.conversation.id);
       if (i >= 0) state.conversations[i] = msg.conversation;
       activeId = msg.conversation.id;
+      usageChart.reset(msg.conversation);
       const am = msg.conversation.messages.find((m) => m.id === msg.id);
       // 流式分段的元素 id 是 assistantId_seq，最终持久化消息 id 是 assistantId
       const elId = streamBuf.id === msg.id && streamBuf.elId ? streamBuf.elId : msg.id;
@@ -1106,7 +982,6 @@ function onPort(msg) {
       if (am?.role === "assistant" && am.content && el) attachMsgFooter(el, am);
     }
     renderHistory();
-    renderCurrentContext();
   }
   if (msg.type === "error") {
     setBusy(false);
@@ -1137,7 +1012,6 @@ function renderChips() {
       renderChips();
     });
   });
-  renderCurrentContext();
 }
 
 function openAttachmentMenu() {
@@ -1246,8 +1120,15 @@ function downloadText(filename, text, type = "text/markdown") {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-function exportMarkdown(id) {
-  const conv = state.conversations.find((c) => c.id === id);
+async function historyConversation(id) {
+  const entry = state.conversations.find(c => c.id === id);
+  if (entry?.messages) return entry;
+  const [conv] = (await loadState(id)).conversations;
+  return conv;
+}
+
+async function exportMarkdown(id) {
+  const conv = await historyConversation(id);
   if (!conv) return;
   downloadText(`${safeFileName(conv.title)}.md`, conversationToMarkdown(conv));
 }
@@ -1266,8 +1147,8 @@ function conversationToText(conv) {
   return sections.join("\n");
 }
 
-function exportText(id) {
-  const conv = state.conversations.find((c) => c.id === id);
+async function exportText(id) {
+  const conv = await historyConversation(id);
   if (!conv) return;
   downloadText(`${safeFileName(conv.title)}.txt`, conversationToText(conv), "text/plain");
 }
@@ -1277,6 +1158,7 @@ function exportPdf(id) {
 }
 
 function renderHistory() {
+  if (els.history.classList.contains("hidden")) return;
   const q = (els.historySearch.value || "").toLowerCase();
   const list = (state.conversations || []).filter((c) => !q || (c.title || "").toLowerCase().includes(q));
   els.historyList.innerHTML = list
@@ -1298,9 +1180,11 @@ function renderHistory() {
     )
     .join("") || `<div class="hist">${t("还没有对话", language())}</div>`;
   els.historyList.querySelectorAll(".hist[data-id]").forEach((el) => {
-    el.addEventListener("click", (e) => {
-      if (e.target.closest("button")) return;
-      const conv = state.conversations.find((c) => c.id === el.dataset.id);
+    el.addEventListener("click", async (e) => {
+      if (e.target.closest("button") || streaming) return;
+      const conv = await historyConversation(el.dataset.id);
+      if (!conv || streaming || !el.isConnected) return;
+      state.conversations = state.conversations.map(entry => entry.id === conv.id ? conv : entry);
       activeId = conv.id;
       renderConv(conv);
       hidePopup(els.history);
@@ -1327,9 +1211,9 @@ function renderHistory() {
     button.addEventListener("click", async (e) => {
       e.stopPropagation();
       await deleteConversation(button.dataset.del);
-      state = await loadState();
+      state = await loadPanelState(activeId === button.dataset.del ? undefined : activeId);
       if (activeId === button.dataset.del) {
-        activeId = state.activeConversationId;
+        activeId = state.settings.sidepanelStartup === "new" ? null : state.activeConversationId;
         const conv = state.conversations.find((c) => c.id === activeId);
         renderConv(conv);
       }
@@ -1435,13 +1319,14 @@ async function addFiles(files) {
 }
 
 function newChat() {
+  renderer.finish();
+  usageChart.reset();
   activeId = null;
   cancelEdit();
   extraTabs = [];
   attachments = [];
   renderContextUsage(null);
   renderChips();
-  renderCurrentContext();
   emptyView();
 }
 
@@ -1452,7 +1337,7 @@ async function persistSelection() {
 }
 
 async function init() {
-  state = await loadState();
+  state = await loadPanelState();
   // 「呼出侧边栏时」设置：recent 继续最近对话，new 每次从新对话开始
   activeId = state.settings.sidepanelStartup === "new" ? null : state.activeConversationId;
   applyTheme();
@@ -1463,33 +1348,14 @@ async function init() {
   connect();
   const conv = state.conversations.find((c) => c.id === activeId);
   renderConv(conv);
-  renderContextUsage(conv?.contextUsage || null);
   renderHistory();
-  await refreshCurrentTab();
 
   $("btnNew").addEventListener("click", newChat);
-  els.btnCurrentContext.addEventListener("click", () => {
-    if (els.currentContextPopover.classList.contains("hidden")) openCurrentContextPopover();
-    else closeCurrentContextPopover();
-  });
-  els.btnCloseCurrentContext.addEventListener("click", () => closeCurrentContextPopover({ restoreFocus: true }));
-  els.currentContextInclude.addEventListener("change", () => {
-    els.includePage.checked = els.currentContextInclude.checked;
-    currentPageStatus = null;
-    state.settings.readPageByDefault = els.includePage.checked;
-    saveSettings({ readPageByDefault: els.includePage.checked });
-    renderCurrentContext();
-  });
-  chrome.tabs.onActivated.addListener(refreshCurrentTab);
-  chrome.tabs.onRemoved.addListener(refreshCurrentTab);
-  chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
-    if (changeInfo.status === "loading") currentPageStatus = null;
-    if (changeInfo.title || changeInfo.url || changeInfo.status) refreshCurrentTab();
-  });
-  chrome.windows.onFocusChanged.addListener(refreshCurrentTab);
   $("btnHistory").addEventListener("click", () => {
-    if (els.history.classList.contains("hidden")) showPopup(els.history);
-    else hidePopup(els.history);
+    if (els.history.classList.contains("hidden")) {
+      showPopup(els.history);
+      renderHistory();
+    } else hidePopup(els.history);
   });
   $("btnSettings").addEventListener("click", () => chrome.runtime.openOptionsPage());
   els.btnContext.addEventListener("click", () => {
@@ -1522,12 +1388,12 @@ async function init() {
     if (!e.target.closest(".attachment-menu") && !e.target.closest("#btnAdd")) closeAttachmentMenu();
     if (!e.target.closest("#history") && !e.target.closest("#btnHistory")) hidePopup(els.history);
     if (!e.target.closest(".context-meter-wrap")) closeContextPopover();
-    if (!e.target.closest(".current-context-wrap")) closeCurrentContextPopover();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !els.currentContextPopover.classList.contains("hidden")) {
+    if (e.key === "Escape" && !els.contextPopover.classList.contains("hidden")) {
       e.preventDefault();
-      closeCurrentContextPopover({ restoreFocus: true });
+      closeContextPopover();
+      els.btnContext.focus();
     }
   });
   $("btnSend").addEventListener("click", send);
@@ -1548,10 +1414,8 @@ async function init() {
     saveSettings({ thinkingDefault: els.thinking.checked });
   });
   els.includePage.addEventListener("change", () => {
-    currentPageStatus = null;
     state.settings.readPageByDefault = els.includePage.checked;
     saveSettings({ readPageByDefault: els.includePage.checked });
-    renderCurrentContext();
   });
   els.historySearch.addEventListener("input", renderHistory);
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -1567,7 +1431,6 @@ async function init() {
       fillSkills();
       renderConv(state.conversations.find((c) => c.id === activeId));
       renderHistory();
-      renderCurrentContext();
     }
   });
 

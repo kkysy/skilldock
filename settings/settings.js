@@ -1,4 +1,4 @@
-import { loadState, saveSettings, updateState, exportBundle, importBundle, emptyState, DEFAULT_PROVIDERS, sortProviders } from "../shared/storage.js";
+import { loadState, saveSettings, updateConfiguration, updateState, exportBundle, importBundle, emptyState, DEFAULT_PROVIDERS, sortProviders } from "../shared/storage.js";
 import { listRemoteModels } from "../shared/providers.js";
 import { uid } from "../shared/utils.js";
 import { localizeDocument, normalizeLanguage, t } from "../shared/i18n.js";
@@ -11,7 +11,7 @@ let generalSaveTimer;
 // 只更新目标条目的字段，不把设置页打开时的旧会话快照写回。
 async function saveItem(collection, id, patch, create = false) {
   const fields = structuredClone(patch);
-  const next = await updateState((latest) => {
+  const next = await updateConfiguration((latest) => {
     const item = latest[collection].find((entry) => entry.id === id);
     if (item) Object.assign(item, fields);
     else if (create) latest[collection].push({ id, ...fields });
@@ -22,7 +22,7 @@ async function saveItem(collection, id, patch, create = false) {
 }
 
 async function removeItem(collection, id) {
-  const next = await updateState((latest) => {
+  const next = await updateConfiguration((latest) => {
     latest[collection] = latest[collection].filter((entry) => entry.id !== id);
     return latest;
   });
@@ -334,7 +334,7 @@ function renderSkills() {
 
 async function init() {
   // 非扩展环境（如本地预览）下 chrome.storage 不可用，退回默认状态保证页面可看
-  state = await loadState().catch(() => emptyState());
+  state = await loadState(null).catch(() => emptyState());
   applyTheme();
   fillGeneral();
   applyLanguage();
@@ -428,8 +428,8 @@ async function init() {
     }
   });
 
-  $("exportBtn").addEventListener("click", () => {
-    const blob = new Blob([JSON.stringify(exportBundle(state), null, 2)], { type: "application/json" });
+  $("exportBtn").addEventListener("click", async () => {
+    const blob = new Blob([JSON.stringify(exportBundle(await loadState()), null, 2)], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = `skilldock-backup-${new Date().toISOString().slice(0, 10)}.json`;

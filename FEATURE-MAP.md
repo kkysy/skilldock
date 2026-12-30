@@ -31,8 +31,8 @@
 | 重生成回答 | `regenerate` |
 | 分叉对话 | `forkFrom` |
 | 发送消息（含编辑截断、本地气泡） | `send` |
-| 流式输出接收（delta/思考/工具/完成） | `onPort` + `upsertById` + `streamBuf` |
-| 当前上下文栏（页面/附件/技能/对话详情） | `refreshCurrentTab` / `renderCurrentContext` / `openCurrentContextPopover`；页面状态走 `page_context` |
+| 流式输出接收（delta/思考/工具/完成） | `onPort` / `streamElement` / `stream-renderer.js` 的 `createStreamRenderer` |
+| 输入和输出折线、上下文进度 | `usage-chart.js` 的 `createUsageChart` / `renderContextUsage` / `openContextPopover`，每个对话请求对应一个点 |
 | 等待首个响应的加载转圈 | `showWorking` / `hideWorking`（样式 `.working` / `.spinner`） |
 | 工具调用一句话摘要 | `toolSummary` |
 | 思考/工具过程折叠成「过程」条 | `collapseTrace` |
@@ -46,12 +46,15 @@
 | 历史对话列表 | `renderHistory`，搜 "history" |
 | 样式 | `sidepanel.css`：气泡 `.msg.user .user-bubble`、折叠 `.user-bubble.collapsed`、底部按钮 `.msg-foot`、过程折叠 `.trace` |
 
-## 后台管线（background/sw.js）
+## 后台管线（background/）
 
 | 功能 | 锚点 |
 |---|---|
 | 聊天主流程（组上下文→调模型→回推流） | `handleChat` |
-| 首轮回答后生成短标题（额外模型请求，失败回退） | `shouldGenerateConversationTitle` / `createConversationTitle` / `cleanConversationTitle` |
+| 单轮模型流与用量 | `model-round.js` 的 `runModelRound`，`shared/usage.js` 的 `trackCall` |
+| 工具权限、去重、结果和图片 | `tool-round.js` 的 `runToolRound` |
+| 上下文预算与压缩 | `conversation.js` 的 `contextUsageFor` / `compactConversation` |
+| 首轮回答后生成短标题（额外模型请求，失败回退） | `conversation.js` 的 `shouldGenerateConversationTitle` / `createConversationTitle` / `cleanConversationTitle` |
 | 编辑消息时后台截断会话 | `handleChat` 里 `req.editMessageId` 分支 |
 | 工具分发（读页面/搜索/点击/填写等） | `runTool` |
 | 技能决定可用哪些工具 | `toolNamesFor` |
@@ -87,9 +90,9 @@
 | 功能 | 文件 / 锚点 |
 |---|---|
 | 界面文案翻译（zh→en 词表） | `i18n.js` 顶部 `COPY.en`，加新文案改这里 |
-| 状态存储与读写 | `storage.js`：`loadState` / `saveState` / `upsertConversation` / `newConversation` |
+| 状态存储与读写 | `storage.js`：`loadPanelState` / `loadState` / `updateConfiguration` / `upsertConversation` |
 | 默认技能定义 | `storage.js`：`defaultSkills` |
-| 数据迁移（老版本状态升级） | `storage.js`：`migrate` |
+| 数据迁移（老版本状态升级） | `storage.js` 的 `readIndex` / `commitChats`，首次保存会话时按 ID 拆分正文 |
 | 导入导出数据包 | `storage.js`：`exportBundle` / `importBundle` |
 | 模型 API 适配（OpenAI/Anthropic/Gemini 流式） | `providers.js`：`streamChat` / `toOpenAIMessages` / `toGeminiContents` |
 | 拉取远程模型列表 | `providers.js`：`listRemoteModels` |
@@ -114,3 +117,10 @@
 - **加一个智能体工具**：`shared/providers.js` 的 `TOOL_DEFS`（定义参数）+ `background/sw.js` 的 `runTool` + `toolNamesFor`，页面侧操作加到 `content/content.js`。
 - **改默认技能**：`shared/storage.js` 的 `defaultSkills`。
 - **加模型服务商类型**：`shared/providers.js`。
+
+
+## 离线回归
+
+运行 `node checkpoints/run-smoke.mjs`。该命令只执行 `smoke-*.mjs`，使用模拟数据和模拟服务商响应。
+
+侧栏从 `skilldock_chat_index` 读取标题和时间，正文按 `skilldock_chat:<id>` 读取。配置仍在 `skilldock_v1`。旧版不能直接读取已拆分的会话，切回旧版前先用设置页导出可见文字备份。该备份不含附件、网页上下文或工具记录。

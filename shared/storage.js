@@ -187,50 +187,128 @@ function migrate(raw) {
   };
 }
 
-export async function loadState() {
-  const bag = await chrome.storage.local.get(KEY);
-  return migrate(bag[KEY]);
-}
-
-export async function saveState(state) {
-  await chrome.storage.local.set({ [KEY]: state });
-  return state;
-}
-
-// 扩展页面和 worker 共用写锁，避免设置补丁与会话检查点读改写相互覆盖。
+// Keep the existing settings key for content scripts. Conversation bodies are
+// separate keys so a tool checkpoint never has to copy unrelated attachments.
+const INDEX = "skilldock_chat_index";
+const chatKey = id => "skilldock_chat:" + id;
 let stateWriteQueue = Promise.resolve();
 
-export function updateState(mutator, { signal } = {}) {
-  const update = async () => {
-    const check = () => {
-      if (signal?.aborted) throw new DOMException("已停止", "AbortError");
-    };
-    check();
-    const state = await loadState();
-    check();
-    const next = await mutator(state) || state;
-    check();
-    await saveState(next);
-    return next;
-  };
+function locked(work, mode = "exclusive") {
   if (globalThis.navigator?.locks) {
-    return navigator.locks.request("skilldock-state", update);
+    return navigator.locks.request("skilldock-state", { mode }, work);
   }
-  // 不支持 Web Locks 的环境至少保证当前上下文内串行写入。
-  const pending = stateWriteQueue.then(update);
+  const pending = stateWriteQueue.then(work);
   stateWriteQueue = pending.catch(() => {});
   return pending;
 }
 
+function configuration(state) {
+  const { settings, providers, skills } = state;
+  return { settings, providers, skills };
+}
+
+async function readIndex() {
+  const bag = await chrome.storage.local.get([KEY, INDEX]);
+  const state = migrate(bag[KEY]);
+  const index = bag[INDEX];
+  // Legacy data remains readable until the first successful chat write.
+  const entries = index ? index.entries : state.conversations.map(historyEntry);
+  const ids = entries.map(c => c.id);
+  if (index) state.activeConversationId = index.activeConversationId;
+  return { state, ids, entries, legacy: !index };
+}
+
+async function hydrate({ state, ids, legacy }, conversationId) {
+  const selected = conversationId === undefined ? ids : ids.filter(id => id === conversationId);
+  if (legacy) {
+    if (conversationId !== undefined) state.conversations = state.conversations.filter(c => c.id === conversationId);
+  } else if (selected.length) {
+    const bag = await chrome.storage.local.get(selected.map(chatKey));
+    state.conversations = selected.map(id => {
+      const chat = bag[chatKey(id)];
+      if (!chat) throw new Error("会话记录缺失：" + id);
+      return chat;
+    });
+  }
+  return state;
+}
+
+function historyEntry({ id, title, createdAt, updatedAt }) {
+  return { id, title, createdAt, updatedAt };
+}
+
+// The sidebar needs all titles but only one conversation body at startup.
+export function loadPanelState(selectedId) {
+  return locked(async () => {
+    const index = await readIndex();
+    const { state, entries } = index;
+    const active = selectedId === undefined
+      ? (state.settings.sidepanelStartup === "new" ? null : state.activeConversationId)
+      : selectedId;
+    const [chat] = (await hydrate(index, active)).conversations;
+    state.conversations = entries.map(entry => entry.id === chat?.id ? chat : entry);
+    return state;
+  }, "shared");
+}
+
+// Omit the argument for full export. Pass null for settings only.
+export function loadState(conversationId) {
+  return locked(async () => hydrate(await readIndex(), conversationId), "shared");
+}
+
+async function commitChats(previous, ids, activeConversationId, changed, config) {
+  if (ids.some(id => typeof id !== "string" || !id) || new Set(ids).size !== ids.length) {
+    throw new Error("对话 ID 缺失或重复");
+  }
+  const byId = new Map(previous.entries.map(entry => [entry.id, entry]));
+  for (const chat of changed) byId.set(chat.id, historyEntry(chat));
+  const entries = ids.map(id => byId.get(id));
+  const active = ids.includes(activeConversationId) ? activeConversationId : null;
+  const patch = { [INDEX]: { entries, activeConversationId: active } };
+  if (config || previous.legacy) patch[KEY] = configuration(config || previous.state);
+  // Migrate inline history and its index in the same set. Never remove old
+  // keys before the replacement has been accepted by the storage backend.
+  const keep = new Set(ids);
+  if (previous.legacy && !config) {
+    for (const c of previous.state.conversations) if (keep.has(c.id)) patch[chatKey(c.id)] = c;
+  }
+  for (const c of changed) patch[chatKey(c.id)] = c;
+  await chrome.storage.local.set(patch);
+  const removed = previous.ids.filter(id => !keep.has(id)).map(chatKey);
+  if (removed.length) await chrome.storage.local.remove(removed);
+}
+
+// Full-state mutation is reserved for explicit imports.
+export function updateState(mutator) {
+  return locked(async () => {
+    const previous = await readIndex();
+    const state = await hydrate(previous);
+    const next = await mutator(state) || state;
+    await commitChats(previous, next.conversations.map(c => c.id), next.activeConversationId, next.conversations, next);
+    return next;
+  });
+}
+
+export function updateConfiguration(mutator) {
+  return locked(async () => {
+    const raw = (await chrome.storage.local.get(KEY))[KEY];
+    const state = migrate(raw);
+    const next = await mutator(state) || state;
+    // Before migration KEY may still own inline conversations.
+    await chrome.storage.local.set({ [KEY]: { ...raw, ...configuration(next) } });
+    return next;
+  });
+}
+
 export function saveSettings(patch) {
-  return updateState((state) => {
+  return updateConfiguration((state) => {
     state.settings = { ...state.settings, ...patch };
     return state;
   });
 }
 
 export async function getSettings() {
-  return (await loadState()).settings;
+  return (await loadState(null)).settings;
 }
 
 export function findProvider(state, id) {
@@ -261,27 +339,23 @@ export function newConversation(partial = {}) {
   };
 }
 
-export async function upsertConversation(conv, { signal } = {}) {
-  return updateState((state) => {
-    const i = state.conversations.findIndex((c) => c.id === conv.id);
+export function upsertConversation(conv, { signal } = {}) {
+  return locked(async () => {
+    signal?.throwIfAborted();
+    const previous = await readIndex();
+    signal?.throwIfAborted();
     conv.updatedAt = now();
-    if (i >= 0) state.conversations[i] = conv;
-    else state.conversations.unshift(conv);
-    if (state.conversations.length > 200) {
-      state.conversations = state.conversations.slice(0, 200);
-    }
-    state.activeConversationId = conv.id;
-    return state;
-  }, { signal });
+    const ids = [conv.id, ...previous.ids.filter(id => id !== conv.id)].slice(0, 200);
+    await commitChats(previous, ids, conv.id, [conv]);
+  });
 }
 
-export async function deleteConversation(id) {
-  return updateState((state) => {
-    state.conversations = state.conversations.filter((c) => c.id !== id);
-    if (state.activeConversationId === id) {
-      state.activeConversationId = state.conversations[0]?.id || null;
-    }
-    return state;
+export function deleteConversation(id) {
+  return locked(async () => {
+    const previous = await readIndex();
+    const ids = previous.ids.filter(item => item !== id);
+    const active = previous.state.activeConversationId;
+    await commitChats(previous, ids, active === id ? ids[0] ?? null : active, []);
   });
 }
 

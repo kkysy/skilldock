@@ -10,7 +10,7 @@ function esc(s) {
 async function main() {
   const params = new URLSearchParams(location.search);
   const id = params.get("id");
-  const state = await loadState();
+  const state = await loadState(id);
   const conv = (state.conversations || []).find((c) => c.id === id);
   const doc = document.getElementById("doc");
   if (!conv) {
