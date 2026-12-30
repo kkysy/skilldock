@@ -19,6 +19,9 @@ export function trackCall(input, emit) {
   let tick = 0;
   const activity = [0];
   function publish(final) {
+    // A streaming zero can be a placeholder. Always respect a reported final count.
+    const reported = usage?.completion;
+    const estimatedOutput = reported == null || (!final && reported === 0 && output > 0);
     const sample = {
       ...usage,
       // Only retain the tail of the stream. Provider totals can include hidden
@@ -26,9 +29,9 @@ export function trackCall(input, emit) {
       activity: activity.slice(),
       tick,
       prompt: usage?.prompt ?? input,
-      completion: usage?.completion ?? Math.ceil(output),
+      completion: estimatedOutput ? Math.ceil(output) : reported,
       estimatedInput: usage?.prompt == null,
-      estimatedOutput: usage?.completion == null
+      estimatedOutput
     };
     emit({ type: "call_usage", sample, final });
     return sample;
