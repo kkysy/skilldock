@@ -83,7 +83,7 @@ let composerLocked = false;
 let contextUsage = null;
 const popupTimers = new WeakMap();
 
-const usageChart = createUsageChart(els.btnContext, $("usageDetail"), language, compactTokenCount);
+const usageChart = createUsageChart(els.btnContext, els.contextPopover, language, compactTokenCount);
 
 function language() {
   return normalizeLanguage(state?.settings?.language);
@@ -343,6 +343,11 @@ function renderContextUsage(usage = contextUsage) {
   const percentage = `${percent < 10 && tokens ? Number(percent.toFixed(1)) : Math.round(percent)}%`;
   els.contextPercent.textContent = percentage;
   els.contextProgress.style.width = `${percent}%`;
+  // Cache hits are included in the prompt. Do not carry them into a new estimate.
+  const latest = usageChart.latest;
+  const cached = latest?.prompt === actual ? latest.cached : contextUsage?.cachedTokens;
+  const hits = actual && Number.isFinite(cached) ? Math.max(0, Math.min(actual, cached)) : 0;
+  $("cacheProgress").style.width = `${100 * Math.min(hits, limit) / Math.max(1, Math.min(tokens, limit))}%`;
   els.contextUsageText.textContent = label;
 }
 
@@ -881,7 +886,7 @@ function onPort(msg) {
   if (msg.type === "call_usage") {
     usageChart.update(msg.sample, msg.final);
     const key = msg.sample.estimatedInput ? "estimatedTokens" : "actualTokens";
-    if (msg.sample.prompt !== contextUsage?.[key]) renderContextUsage({ [key]: msg.sample.prompt });
+    renderContextUsage({ [key]: msg.sample.prompt });
     return;
   }
   if (msg.type === "compacting") {
@@ -894,8 +899,8 @@ function onPort(msg) {
     showWorking();
   }
   if (msg.type === "conversation") {
-    if (msg.contextUsage) renderContextUsage(msg.contextUsage);
     usageChart.reset(msg.conversation);
+    renderContextUsage(msg.contextUsage ?? msg.conversation.contextUsage ?? null);
     activeId = msg.conversation.id;
     state.activeConversationId = activeId;
     const i = state.conversations.findIndex((c) => c.id === activeId);
@@ -968,11 +973,11 @@ function onPort(msg) {
     collapseTrace();
     els.messages.querySelectorAll(".streaming").forEach((e) => e.classList.remove("streaming"));
     if (msg.conversation) {
-      if (msg.conversation.contextUsage) renderContextUsage(msg.conversation.contextUsage);
       const i = state.conversations.findIndex((c) => c.id === msg.conversation.id);
       if (i >= 0) state.conversations[i] = msg.conversation;
       activeId = msg.conversation.id;
       usageChart.reset(msg.conversation);
+      renderContextUsage(msg.conversation.contextUsage ?? null);
       const am = msg.conversation.messages.find((m) => m.id === msg.id);
       // 流式分段的元素 id 是 assistantId_seq，最终持久化消息 id 是 assistantId
       const elId = streamBuf.id === msg.id && streamBuf.elId ? streamBuf.elId : msg.id;

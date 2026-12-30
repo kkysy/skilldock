@@ -8,14 +8,23 @@ export function estimateTextTokens(value) {
   return Math.ceil(tokenWeight(value));
 }
 
+export const BIN_MS = 500;
+export const BIN_COUNT = 40;
+
 // One tracker per model request. Streaming usage events are snapshots, not deltas.
 export function trackCall(input, emit) {
   let output = 0;
   let usage;
-  let updated = Date.now();
+  const start = Date.now();
+  let tick = 0;
+  const activity = [0];
   function publish(final) {
     const sample = {
       ...usage,
+      // Only retain the tail of the stream. Provider totals can include hidden
+      // tokens, so never charge a final correction to the last time bin.
+      activity: activity.slice(),
+      tick,
       prompt: usage?.prompt ?? input,
       completion: usage?.completion ?? Math.ceil(output),
       estimatedInput: usage?.prompt == null,
@@ -27,13 +36,23 @@ export function trackCall(input, emit) {
   publish(false);
   return {
     observe(event) {
+      const now = Date.now();
+      const next = Math.max(tick, Math.floor((now - start) / BIN_MS));
+      if (next > tick) {
+        // Publish closed bins so the leading edge doesn't keep dropping to zero.
+        activity.push(...Array(Math.min(next - tick - 1, BIN_COUNT)).fill(0));
+        activity.splice(0, Math.max(0, activity.length - BIN_COUNT));
+        tick = next - 1;
+        publish(false);
+        tick = next;
+        if (activity.length === BIN_COUNT) activity.shift();
+        activity.push(0);
+      }
+      const before = Math.ceil(output);
       if (event.type === "usage") usage = event.usage;
       if (event.type === "text" || event.type === "thinking") output += tokenWeight(event.text);
       if (event.type === "tool_calls") output += tokenWeight(JSON.stringify(event.calls));
-      if (Date.now() - updated >= 150) {
-        publish(false);
-        updated = Date.now();
-      }
+      activity[activity.length - 1] += Math.ceil(output) - before;
     },
     finish() { return { usage, sample: publish(true) }; }
   };

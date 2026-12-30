@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { trackCall, estimateTextTokens } from "../shared/usage.js";
-import { recentCalls, createUsageChart } from "../sidepanel/usage-chart.js";
+import { timeline, recentCalls, createUsageChart } from "../sidepanel/usage-chart.js";
 import { streamChat } from "../shared/providers.js";
 
 const events = [];
@@ -20,15 +20,57 @@ assert.equal(events.filter(e => e.final).length, 2);
 const messages = Array.from({length: 25}, (_, prompt) => ({ role: "assistant", usage: { prompt } }));
 assert.equal(recentCalls(messages)[0].prompt, 5);
 const els = {};
-const button = { setAttribute(){}, classList:{toggle(){}}, querySelector(key){ return els[key] ??= {setAttribute(){}}; } };
-const chart = createUsageChart(button, {}, () => "en", String);
+const button = {
+  setAttribute(){}, classList:{toggle(){}},
+  querySelector(key){
+    return els[key] ??= {
+      querySelector: button.querySelector,
+      getAttribute(k){ return this[k]; },
+      setAttribute(k,v){ this[k] = v; },
+      removeAttribute(k){ delete this[k]; }
+    };
+  }
+};
+const chart = createUsageChart(button, button, () => "en", String);
 chart.reset({ messages });
 chart.update(sample, false);
-assert.match(els[".usage-input-line"].innerHTML, /stroke-dasharray/);
+assert.doesNotMatch(els[".usage-input-line path"].d, /NaN|Infinity|dasharray/);
 chart.cancel();
-assert.equal(els[".usage-in"].textContent, "↑ 24");
+assert.equal(els[".usage-in"].textContent, "24");
 chart.reset();
-assert.equal(els[".usage-input-line"].innerHTML, "");
+assert.equal(els[".usage-input-line path"].d, undefined);
+
+const realNow = Date.now;
+let now = 0;
+Date.now = () => now;
+try {
+  const live = trackCall(5000, e => chart.update(e.sample, e.final));
+  assert.equal(els[".usage-out"].textContent, "…");
+  live.observe({type:"text", text:"abcd"});
+  now = 1050;
+  live.observe({type:"thinking", text:"12345678"});
+  live.observe({type:"usage", usage:{prompt:4900,completion:70}});
+  const saved = live.finish().sample;
+  assert.equal(els["#usageCached"].textContent, "—");
+  assert.equal(els["#usageInput"].textContent, "4900");
+  assert.equal(els["#usageOutput"].textContent, "70");
+  assert.deepEqual(timeline([saved]), {input:[4900,0,0],output:[1,0,2]});
+  const path = els[".usage-output-line path"].d;
+  chart.reset({messages:[{role:"assistant",callUsage:saved}]});
+  assert.equal(els[".usage-output-line path"].d, path);
+  assert.equal(els[".usage-out"].textContent, "70");
+  chart.update({prompt:19000, completion:1100, cached:18200},true);
+  assert.equal(els["#usageCached"].textContent, "18200");
+  assert.equal(chart.latest.cached,18200);
+  chart.update({prompt:19000, completion:1100, cached:0},true);
+  assert.equal(els["#usageCached"].textContent, "0");
+  const long = trackCall(100, emit);
+  now += 30000;
+  long.observe({type:"text",text:"abcd"});
+  const tail = timeline([long.finish().sample]);
+  assert.equal(tail.output.length, 40);
+  assert.ok(tail.input.every(v => v === 0));
+} finally { Date.now = realNow; }
 
 async function readUsage(kind, chunks) {
   globalThis.fetch = async () => new Response(chunks.map(c => "data: " + JSON.stringify(c) + "\n\n").join("") + "data: [DONE]\n\n");

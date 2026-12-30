@@ -3,12 +3,13 @@ import { createStreamRenderer, stableBoundary } from "../sidepanel/stream-render
 import { renderMarkdown } from "../shared/markdown.js";
 import { trace } from "../sidepanel/usage-chart.js";
 
-const samples = [{prompt:2800}, {prompt:3100}, {prompt:3300}];
 for (const width of [100, 240, 560]) {
-  const path = trace(samples, "prompt", "estimatedInput", width, 5, 22);
-  assert.ok(path.includes('cx="5"') && path.includes('cx="' + (width-5) + '"'));
-  assert.equal((path.match(/r="2.4"/g) || []).length,3);
-  assert.doesNotMatch(path,/NaN|Infinity/);
+  for (const legacy of [true, false]) {
+    const path = trace([2800,3100,3300], width, 20, 5000, legacy);
+    assert.equal(path.end, width - 6 - (legacy ? 0 : path.step));
+    assert.equal((path.d.match(/ C/g) || []).length, legacy ? 2 : 3);
+    assert.doesNotMatch(path.d, /NaN|Infinity/);
+  }
 }
 assert.equal(stableBoundary("plain\n\nnext"),7);
 for (const token of ["$$", "```", "- item", "| A |", "1. one"]) assert.equal(stableBoundary(token+"\n\nnext"),0);

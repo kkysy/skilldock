@@ -32,7 +32,7 @@
 | 分叉对话 | `forkFrom` |
 | 发送消息（含编辑截断、本地气泡） | `send` |
 | 流式输出接收（delta/思考/工具/完成） | `onPort` / `streamElement` / `stream-renderer.js` 的 `createStreamRenderer` |
-| 输入和输出折线、上下文进度 | `usage-chart.js` 的 `createUsageChart` / `renderContextUsage` / `openContextPopover`，每个对话请求对应一个点 |
+| 输入和输出折线、上下文进度 | `usage-chart.js` 的 `createUsageChart` / `renderContextUsage` / `openContextPopover`，左侧显示单次请求总量，蓝线标记请求输入，橙线显示每 500 ms 估算输出增量，拼接最近请求的活跃时段。旧记录按请求显示总量 |
 | 等待首个响应的加载转圈 | `showWorking` / `hideWorking`（样式 `.working` / `.spinner`） |
 | 工具调用一句话摘要 | `toolSummary` |
 | 思考/工具过程折叠成「过程」条 | `collapseTrace` |

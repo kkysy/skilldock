@@ -14,16 +14,20 @@
           <button id="btnContext" class="context-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="contextPopover" title="上下文占用" aria-label="上下文占用">
             <span class="usage-values" aria-hidden="true"><span class="usage-in"></span><span class="usage-out"></span></span>
             <svg class="usage-scope" aria-hidden="true" fill="none" stroke="currentColor">
-              <path class="usage-grid"/>
-              <g class="usage-input-line"></g>
-              <g class="usage-output-line"></g>
+              <g class="usage-input-line"><path/><circle r="2.2"/></g>
+              <g class="usage-output-line"><path/><circle r="2.2"/></g>
             </svg>
           </button>
           <div id="contextPopover" class="context-popover hidden" role="dialog" aria-label="上下文占用">
             <div class="context-popover-head"><strong>上下文</strong><span id="contextPercent">0%</span></div>
-            <div class="context-progress" aria-hidden="true"><span id="contextProgress"></span></div>
+            <div class="context-progress" aria-hidden="true"><span id="contextProgress"><span id="cacheProgress"></span></span></div>
             <div id="contextUsageText" class="context-usage-text">0 / 200k tokens</div>
-            <p id="usageDetail" hidden></p>
+            <dl id="usageDetail">
+              <div><dt>输入</dt><dd id="usageInput">—</dd></div>
+              <div><dt>输出</dt><dd id="usageOutput">—</dd></div>
+              <div><dt>缓存命中</dt><dd id="usageCached">—</dd></div>
+            </dl>
+            <p id="usageWrite" hidden></p>
           </div>
         </div>
         <div class="top-actions">
